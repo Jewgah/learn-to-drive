@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- One-off tool: rebuilds src/track.json from the JP Racing track model.
+     npm run dev, open /learn-to-drive/scripts/extract-track.html, then copy(JSON.stringify(window.track)) into src/track.json.
+     The road is a set of flat open surfaces in mesh "track_1" (it is split at the train crossing). Their borders are the
+     edges of the road's base. The tool walks the road from the start gate to the finish gate and measures both edges at every step. -->
+<canvas id="c" width="1400" height="1400" style="background:#111"></canvas>
+<script type="module">
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+const STEP = 3;                                    // metres between centerline samples
+const START = [-27, 180], START_YAW = 0.55;        // JP Racing's start gate (x, z) and its rotation, from its App.tsx
+const FINISH = [-104, -189];
+const REACH = 30;                                  // how far to look sideways for a road edge
+const SKIRT = 0.6;                                 // the road is a raised slab: its top is this much narrower per side than its base (read off a cross-section)
+
+const gltf = await new GLTFLoader().setDRACOLoader(new DRACOLoader()).loadAsync('/learn-to-drive/track-draco.glb');
+gltf.scene.updateMatrixWorld(true);
+const mesh = gltf.scene.getObjectByName('track_1');
+const g = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld), pos = g.attributes.position, ix = g.index.array;
+
+// Weld duplicated vertices, then keep the edges used by exactly one triangle: the borders of open surfaces.
+const ids = new Map(), vid = [], pts = [];
+for (let i = 0; i < pos.count; i++) { const k = [pos.getX(i), pos.getY(i), pos.getZ(i)].map((v) => v.toFixed(2)).join(','); if (!ids.has(k)) { ids.set(k, pts.length); pts.push([pos.getX(i), pos.getY(i), pos.getZ(i)]); } vid.push(ids.get(k)); }
+const count = new Map();
+for (let t = 0; t < ix.length; t += 3) for (let e = 0; e < 3; e++) { const a = vid[ix[t + e]], b = vid[ix[t + (e + 1) % 3]]; const k = a < b ? `${a}_${b}` : `${b}_${a}`; count.set(k, (count.get(k) || 0) + 1); }
+const next = new Map();
+for (const [k, c] of count) if (c === 1) { const [a, b] = k.split('_').map(Number); (next.get(a) || next.set(a, []).get(a)).push(b); (next.get(b) || next.set(b, []).get(b)).push(a); }
+
+// Chain the border edges into loops. Road pieces are the long loops; trees, signs and rail ties are short ones.
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[2] - b[2]);
+const seen = new Set(), loops = [];
+for (const s of next.keys()) { if (seen.has(s)) continue; const loop = [s]; seen.add(s); let cur = s;
+  for (;;) { const n = next.get(cur).find((v) => !seen.has(v)); if (n === undefined) break; loop.push(n); seen.add(n); cur = n; }
+  let len = 0; for (let i = 0; i < loop.length; i++) len += dist(pts[loop[i]], pts[loop[(i + 1) % loop.length]]);
+  loops.push({ len, pts: loop.map((i) => pts[i]) }); }
+const long = loops.filter((l) => l.len > 100), low = (l) => Math.min(...l.pts.map((q) => q[1]));
+const ground = Math.min(...long.map(low));
+const road = long.filter((l) => low(l) < ground + 0.1); // the rails are long loops too, but they sit above the ground
+const top = Math.max(...road.flatMap((l) => l.pts.map((q) => q[1]))); // the slab's top shows where a road piece is cut off
+const walls = road.flatMap((l) => l.pts.map((p, i) => [p, l.pts[(i + 1) % l.pts.length]]));
+
+// Distance to the nearest wall along a ray (origin o, unit direction d), or null.
+// Walls that run almost along the ray are skipped: looking sideways, those are the end caps of a road piece, not its edges.
+const cast = (o, d) => { let best = null;
+  for (const [a, b] of walls) { const ex = b[0] - a[0], ez = b[2] - a[2], den = d[0] * ez - d[1] * ex; if (Math.abs(den) < 0.6 * Math.hypot(ex, ez)) continue;
+    const t = ((a[0] - o[0]) * ez - (a[2] - o[1]) * ex) / den, u = ((a[0] - o[0]) * d[1] - (a[2] - o[1]) * d[0]) / den;
+    if (t > 0 && t < REACH && u >= 0 && u <= 1 && (best === null || t < best)) best = t; }
+  return best; };
+
+// Walk the road: look left and right, step to the middle, move on. A gap in an edge keeps the last width.
+let p = START.slice(), d = [Math.cos(START_YAW), -Math.sin(START_YAW)], wl = 9, wr = 9; const rough = [];
+for (let k = 0; k < 2000; k++) { const n = [d[1], -d[0]]; // left of travel
+  wl = cast(p, n) ?? wl; wr = cast(p, [-n[0], -n[1]]) ?? wr;
+  const c = [p[0] + n[0] * (wl - wr) / 2, p[1] + n[1] * (wl - wr) / 2]; wl = wr = (wl + wr) / 2;
+  if (rough.length) { const q = rough.at(-1), h = Math.hypot(c[0] - q[0], c[1] - q[1]); d = [(c[0] - q[0]) / h, (c[1] - q[1]) / h]; }
+  rough.push(c); if (k > 20 && Math.hypot(c[0] - FINISH[0], c[1] - FINISH[1]) < 12) break;
+  p = [c[0] + d[0] * 1, c[1] + d[1] * 1]; }
+
+// Even samples along the walked line, then both edges re-measured square to it.
+const resample = (line, step) => { const out = [line[0]]; let need = step;
+  for (let i = 0; i < line.length - 1; i++) { let a = line[i]; const b = line[i + 1]; let seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    while (seg >= need) { const t = need / seg; a = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; out.push(a); seg -= need; need = step; }
+    need -= seg; }
+  return out; };
+const center = resample(rough, STEP), left = [], right = []; let gaps = 0; wl = wr = 9;
+center.forEach((c, i) => { const a = center[Math.max(0, i - 1)], b = center[Math.min(center.length - 1, i + 1)], h = Math.hypot(b[0] - a[0], b[1] - a[1]), n = [(b[1] - a[1]) / h, -(b[0] - a[0]) / h];
+  const hl = cast(c, n), hr = cast(c, [-n[0], -n[1]]); if (hl === null || hr === null) gaps++; wl = hl ?? wl; wr = hr ?? wr;
+  left.push([c[0] + n[0] * (wl - SKIRT), c[1] + n[1] * (wl - SKIRT)]); right.push([c[0] - n[0] * (wr - SKIRT), c[1] - n[1] * (wr - SKIRT)]); });
+const r = (q) => q.map((v) => +v.toFixed(2));
+window.track = { step: STEP, y: +top.toFixed(2), center: center.map(r), left: left.map(r), right: right.map(r) };
+const widths = center.map((_, i) => Math.hypot(left[i][0] - right[i][0], left[i][1] - right[i][1]));
+window.stats = { loops: loops.length, roadPieces: road.map((l) => +l.len.toFixed(0)), walls: walls.length, ground: +ground.toFixed(2), top: +top.toFixed(2), samples: center.length, length: (center.length - 1) * STEP, gaps, widthMin: +Math.min(...widths).toFixed(1), widthMax: +Math.max(...widths).toFixed(1), end: r(center.at(-1)) };
+
+// Picture to eyeball: walls grey, left edge red, right edge blue, centerline white, start green, finish yellow.
+const ctx = document.getElementById('c').getContext('2d'), S = 2.5, o = 280;
+ctx.strokeStyle = '#555'; for (const [a, b] of walls) { ctx.beginPath(); ctx.moveTo((a[0] + o) * S, (a[2] + o) * S); ctx.lineTo((b[0] + o) * S, (b[2] + o) * S); ctx.stroke(); }
+const path = (l, c) => { ctx.strokeStyle = c; ctx.beginPath(); l.forEach((q, i) => ctx[i ? 'lineTo' : 'moveTo']((q[0] + o) * S, (q[1] + o) * S)); ctx.stroke(); };
+path(left, '#f55'); path(right, '#59f'); path(center, '#fff');
+ctx.strokeStyle = '#999'; center.forEach((_, i) => { if (i % 10) return; ctx.beginPath(); ctx.moveTo((left[i][0] + o) * S, (left[i][1] + o) * S); ctx.lineTo((right[i][0] + o) * S, (right[i][1] + o) * S); ctx.stroke(); });
+ctx.fillStyle = '#5f5'; ctx.fillRect((center[0][0] + o) * S - 5, (center[0][1] + o) * S - 5, 10, 10); ctx.fillStyle = '#ff5'; ctx.fillRect((center.at(-1)[0] + o) * S - 5, (center.at(-1)[1] + o) * S - 5, 10, 10);
+window.done = true;
+</script>
